@@ -1,11 +1,14 @@
-#define MEMORY_RESERVED 512
+#define C8VM_FONT_SET_SIZE 80U
+#define C8VM_PROGRAM_START 0x0200
+#define C8VM_FONT_START 0x050
+#define C8VM_DEFAULT_SEED 0x06042004
 
-#include "chip8.h"
+#include "../include/chip8.h"
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
-#include <stdlib.h>
-#include <time.h>
 
-static const uint8_t FONT_SET[80] = {
+static const uint8_t FONT_SET[C8VM_FONT_SET_SIZE] = {
     0xF0, 0x90, 0x90, 0x90, 0xF0, // 0
     0x20, 0x60, 0x20, 0x20, 0x70, // 1
     0xF0, 0x10, 0xF0, 0x80, 0xF0, // 2
@@ -24,26 +27,39 @@ static const uint8_t FONT_SET[80] = {
     0xF0, 0x80, 0xF0, 0x80, 0x80 // F
 };
 
-void chip8_init(chip8_t *cpu) {
-    memset(cpu, 0, sizeof(chip8_t));
-    cpu->PC = 0x200;
-    memcpy(&cpu->memory[0x050], FONT_SET, sizeof(FONT_SET));
-    srand((uint32_t) time(NULL));
+static uint8_t chip8_rand_byte(chip8_t *const cpu) {
+    uint32_t byte = cpu->rng_state;
+    byte ^= byte << 13;
+    byte ^= byte >> 17;
+    byte ^= byte << 5;
+    cpu->rng_state = byte;
+
+    return (uint8_t)byte;
 }
 
-bool chip8_load_rom(chip8_t *cpu, const uint8_t *rom_data, size_t rom_size) {
-    if (rom_size > MEMORY_SIZE - MEMORY_RESERVED) {
-        return false;
-    }
+void chip8_init(chip8_t *const cpu, uint32_t seed) {
+    if (cpu == NULL) return;
+
+    memset(cpu, 0, sizeof(chip8_t));
+    cpu->PC = C8VM_PROGRAM_START;
+    memcpy(&cpu->memory[C8VM_FONT_START], FONT_SET, C8VM_FONT_SET_SIZE);
+
+    if (seed == 0) seed = C8VM_DEFAULT_SEED;
+    cpu->rng_state = seed;
+}
+
+bool chip8_load_rom(chip8_t *const cpu, const uint8_t *const rom_data, const size_t rom_size) {
+    if (cpu == NULL || rom_data == NULL || rom_size == 0 || rom_size > C8VM_MAX_ROM_SIZE) return false;
 
     memcpy(&cpu->memory[0x200], rom_data, rom_size);
+
     return true;
 }
 
-void chip8_cycle(chip8_t *cpu) {
-    if (cpu->PC + 1 >= MEMORY_SIZE) return;
+void chip8_cycle(chip8_t *const cpu) {
+    if (cpu == NULL || cpu->PC + 1 >= C8VM_MEMORY_SIZE) return;
 
-    const uint16_t opcode = (cpu->memory[cpu->PC] << 8) | cpu->memory[cpu->PC + 1];
+    const uint16_t opcode = ((uint16_t) cpu->memory[cpu->PC] << 8) | cpu->memory[cpu->PC + 1];
     cpu->PC += 2;
 
     const uint8_t x = (opcode & 0x0F00) >> 8;
@@ -52,12 +68,14 @@ void chip8_cycle(chip8_t *cpu) {
     const uint8_t kk = opcode & 0x00FF;
     const uint16_t nnn = opcode & 0x0FFF;
     uint8_t flag;
+    bool key_pressed = false;
 
     switch (opcode & 0xF000) {
         case 0x0000:
             switch (kk) {
                 case 0xE0:
                     memset(cpu->display, 0, sizeof(cpu->display));
+                    cpu->draw_flag = true;
                     break;
                 case 0xEE:
                     if (cpu->SP > 0) cpu->PC = cpu->stack[--cpu->SP];
@@ -71,7 +89,7 @@ void chip8_cycle(chip8_t *cpu) {
             break;
 
         case 0x2000:
-            if (cpu->SP < STACK_SIZE) {
+            if (cpu->SP < C8VM_STACK_SIZE) {
                 cpu->stack[cpu->SP++] = cpu->PC;
                 cpu->PC = nnn;
             }
@@ -154,11 +172,30 @@ void chip8_cycle(chip8_t *cpu) {
             break;
 
         case 0xC000:
-            cpu->V[x] = (uint8_t) (rand() & 0xFF) & kk;
+            cpu->V[x] = chip8_rand_byte(cpu) & kk;
             break;
 
-        case 0xD000:
+        case 0xD000: {
+            cpu->V[0xF] = 0;
+            const uint8_t start_x = cpu->V[x] % C8VM_DISPLAY_WIDTH;
+            const uint8_t start_y = cpu->V[y] % C8VM_DISPLAY_HEIGHT;
+            for (uint8_t row = 0; row < n; row++) {
+                if (cpu->I + row >= C8VM_MEMORY_SIZE) continue;
+                const uint8_t sprite = cpu->memory[cpu->I + row];
+                const uint8_t py = start_y + row;
+                if (py >= C8VM_DISPLAY_HEIGHT) continue;
+                for (uint8_t col = 0; col < 8; col++) {
+                    const uint8_t px = start_x + col;
+                    if (px >= C8VM_DISPLAY_WIDTH) continue;
+                    const uint8_t sprite_pixel = (sprite & (0x80 >> col)) != 0;
+                    if (!sprite_pixel) continue;
+                    if (cpu->display[py][px]) cpu->V[0xF] = 1;
+                    cpu->display[py][px] ^= 1;
+                }
+            }
+            cpu->draw_flag = true;
             break;
+        }
 
         case 0xE000:
             switch (kk) {
@@ -178,10 +215,16 @@ void chip8_cycle(chip8_t *cpu) {
                 case 0x07:
                     cpu->V[x] = cpu->DT;
                     break;
+
                 case 0x0A:
-                    for (size_t i = 0ULL; i < KEYPAD_SIZE; i++) {
-                        if (cpu->keypad[i]) cpu->V[x] = i;
+                    for (uint8_t i = 0; i < C8VM_KEYPAD_SIZE; i++) {
+                        if (cpu->keypad[i]) {
+                            cpu->V[x] = i;
+                            key_pressed = true;
+                            break;
+                        }
                     }
+                    if (!key_pressed) cpu->PC -= 2;
                     break;
 
                 case 0x15:
@@ -197,24 +240,24 @@ void chip8_cycle(chip8_t *cpu) {
                     break;
 
                 case 0x29:
-                    if (cpu->V[x] <= 0x0F) cpu->I = 0x050 + cpu->V[x] * 5;
+                    if (cpu->V[x] & 0x0F) cpu->I = 0x050 + cpu->V[x] * 5;
                     break;
 
                 case 0x33:
-                    if (cpu->I + 2 >= MEMORY_SIZE) break;
+                    if (cpu->I + 2 >= C8VM_MEMORY_SIZE) break;
                     cpu->memory[cpu->I] = cpu->V[x] / 100;
                     cpu->memory[cpu->I + 1] = cpu->V[x] % 100 / 10;
                     cpu->memory[cpu->I + 2] = cpu->V[x] % 10;
                     break;
 
                 case 0x55:
-                    for (size_t i = 0; i <= x && cpu->I + i < MEMORY_SIZE; i++) {
+                    for (uint8_t i = 0; i <= x && cpu->I + i < C8VM_MEMORY_SIZE; i++) {
                         cpu->memory[cpu->I + i] = cpu->V[i];
                     }
                     break;
 
                 case 0x65:
-                    for (size_t i = 0; i <= x && cpu->I + i < MEMORY_SIZE; i++) {
+                    for (uint8_t i = 0; i <= x && cpu->I + i < C8VM_MEMORY_SIZE; i++) {
                         cpu->V[i] = cpu->memory[cpu->I + i];
                     }
                     break;
@@ -226,4 +269,11 @@ void chip8_cycle(chip8_t *cpu) {
         default:
             break;
     }
+}
+
+void chip8_tick_timers(chip8_t *const cpu) {
+    if (cpu == NULL) return;
+
+    if (cpu->DT > 0) cpu->DT--;
+    if (cpu->ST > 0) cpu->ST--;
 }

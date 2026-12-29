@@ -59,7 +59,8 @@ bool chip8_load_rom(chip8_t *const cpu, const uint8_t *const rom_data, const siz
 void chip8_cycle(chip8_t *const cpu) {
     if (cpu == NULL || cpu->PC + 1 >= C8VM_MEMORY_SIZE) return;
 
-    const uint16_t opcode = ((uint16_t) cpu->memory[cpu->PC] << 8) | cpu->memory[cpu->PC + 1];
+    const uint32_t opcode32 = ((uint32_t)cpu->memory[cpu->PC] << 8U) | (uint32_t)cpu->memory[cpu->PC + 1];
+    const uint16_t opcode = (uint16_t)opcode32;
     cpu->PC += 2;
 
     const uint8_t x = (opcode & 0x0F00) >> 8;
@@ -240,7 +241,7 @@ void chip8_cycle(chip8_t *const cpu) {
                     break;
 
                 case 0x29:
-                    if (cpu->V[x] & 0x0F) cpu->I = 0x050 + cpu->V[x] * 5;
+                    cpu->I = C8VM_FONT_START + (cpu->V[x] & 0x0F) * 5;
                     break;
 
                 case 0x33:
